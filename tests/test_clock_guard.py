@@ -11,13 +11,14 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from homeassistant.core import HomeAssistant
-from test_tariff_clock import entry, make_pair, writes
+from test_tariff_clock import PLAN, entry, make_pair, writes
 
 from custom_components.aosmith_ble.client import HeaterState
 from custom_components.aosmith_ble.clock_guard import ClockGuard
 from custom_components.aosmith_ble.const import CONF_AUTO_CLOCK
 from custom_components.aosmith_ble.coordinator import HeaterCoordinator
 from custom_components.aosmith_ble.protocol import ProtocolError
+from custom_components.aosmith_ble.schedule import build_schedule
 from custom_components.aosmith_ble.timing import decode_dr, holiday_dates, schedule_digest, tariff_timing
 
 FIXTURE = json.loads((Path(__file__).parent / "fixtures/dr_transition_20261007.json").read_text())
@@ -277,6 +278,98 @@ async def test_disabled_policy_detects_without_writing(harness):
     h.client.inspect_schedule.assert_not_awaited()
 
 
+async def observe_early(h, boundary, before, after, *, seconds_early=3600):
+    """Poll across an early edge with the normal 30-second cadence."""
+    edge = (boundary - BOUNDARY).total_seconds() - seconds_early
+    for seconds in range(-60, 61, 30):
+        await h.observe(edge + seconds, before if seconds < 0 else after)
+
+
+async def test_fall_back_drift_is_detected_and_next_on_time_edge_verifies_fix(harness):
+    h = harness
+    boundary = datetime(2026, 12, 1, 15, tzinfo=ZONE)
+    # PSEG weekdays: DR1 -> DR3 at 15:00 with Most Savings. The Dec 1 poll
+    # observed the edge at 13:58:49 EST; the sample cadence below is synthetic.
+    schedule = build_schedule(PLAN, "Most Savings")
+    h.coordinator.tariff_state["applied_schedule"] = schedule
+    h.coordinator.tariff_state["applied_preference"] = "Most Savings"
+    h.client.inspect_schedule.return_value = {**schedule, "complete": True}
+    word = schedule["extra"]["words"][25]
+
+    async def poll(at, code):
+        await h.observe(
+            (at - BOUNDARY).total_seconds(),
+            code,
+            registers={"energy_preference_experimental": word},
+        )
+
+    edge = boundary - timedelta(seconds=3671)
+    for seconds in range(-60, 61, 30):
+        await poll(edge + timedelta(seconds=seconds), 6 if seconds < 0 else 8)
+    guard = h.coordinator.clock_guard
+    assert guard.data["status"] == "Clock set; awaiting verification"
+    assert guard.data["desync_count"] == 1
+    assert guard.data["last_desync_kind"] == "early"
+    assert guard.data["early_transition_at"] == boundary.isoformat()
+    assert guard.data["early_transition_observed_at"] == edge.isoformat()
+    assert guard.data["early_by_seconds"] == 3671
+    assert h.coordinator.clock.state["last_reason"] == "early_tariff_transition"
+    h.client.set_clock.assert_awaited_once()
+
+    for seconds in range(-90, 91, 30):
+        await poll(boundary + timedelta(seconds=seconds), 6 if seconds < 0 else 8)
+    assert guard.data["status"] == "In sync"
+    assert guard.data["last_verified_transition"] == boundary.isoformat()
+    assert not guard.data["desync_active"]
+    h.client.set_clock.assert_awaited_once()
+
+
+async def test_early_boundary_reports_without_writing_when_disabled(harness):
+    h = harness
+    h.coordinator.options[CONF_AUTO_CLOCK] = False
+    await observe_early(h, BOUNDARY, 6, 0)
+    assert h.coordinator.clock_guard.data["early_by_seconds"] == 3600
+    assert h.coordinator.clock_guard.data["desync_active"]
+    h.client.inspect_schedule.assert_not_awaited()
+    h.client.set_clock.assert_not_awaited()
+
+
+@pytest.mark.parametrize("scenario", ["transient", "new_connection", "too_far", "within_grace"])
+async def test_early_clock_evidence_must_be_unambiguous(harness, scenario):
+    h = harness
+    if scenario == "transient":
+        for offset, code in [(-3660, 6), (-3630, 6), (-3600, 0), (-3570, 0), (-3540, 6)]:
+            await h.observe(offset, code)
+    elif scenario == "new_connection":
+        await h.observe(-3660, 6)
+        await h.observe(-3630, 6)
+        h.coordinator.clock_guard.unavailable()
+        for seconds in range(-3600, -3479, 30):
+            await h.observe(seconds, 0)
+    else:
+        await observe_early(h, BOUNDARY, 6, 0, seconds_early=5401 if scenario == "too_far" else 180)
+    assert not h.coordinator.clock_guard.data["desync_active"]
+    h.client.set_clock.assert_not_awaited()
+
+
+@pytest.mark.parametrize("change", ["level reverted", "boundary passed", "sample stale"])
+async def test_early_correction_rechecks_conditions_after_readback(harness, change):
+    h = harness
+
+    async def capture():
+        if change == "boundary passed":
+            h.now = BOUNDARY
+        observed_at = h.now - timedelta(minutes=5) if change == "sample stale" else h.now
+        h.client.read_state.return_value = state(observed_at, 6 if change == "level reverted" else 0)
+        return {**deepcopy(FIXTURE["schedule"]), "complete": True}
+
+    h.client.inspect_schedule.side_effect = capture
+    await observe_early(h, BOUNDARY, 6, 0)
+    assert h.coordinator.clock_guard.data["desync_active"]
+    assert h.coordinator.clock_guard.data["status"] == "Check unavailable"
+    h.client.set_clock.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "updates",
     [
@@ -451,10 +544,6 @@ async def test_missing_fresh_override_status_pauses_verification(harness):
 
 
 async def test_old_applied_plan_is_rebuilt_instead_of_using_unconfirmed_candidate(harness):
-    from test_tariff_clock import PLAN
-
-    from custom_components.aosmith_ble.schedule import build_schedule
-
     h = harness
     tariff = h.coordinator.tariff_state
     del tariff["applied_schedule"]

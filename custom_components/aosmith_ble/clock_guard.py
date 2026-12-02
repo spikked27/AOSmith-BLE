@@ -19,6 +19,7 @@ PRE_WINDOW = 300
 MAX_GAP = 90
 CONFIRM_SPAN = 60
 CHECK_WINDOW = 600
+EARLY_WINDOW = 90 * 60
 CORRECTION_INTERVAL = 86400
 
 
@@ -43,6 +44,15 @@ def gate_reason(state):
     return None
 
 
+def fresh_dr_time(state, now):
+    observed = state.register_read_at.get("dr_status")
+    if observed is not None:
+        observed = datetime.fromisoformat(observed).astimezone(now.tzinfo)
+        if 0 <= now.timestamp() - observed.timestamp() <= MAX_GAP:
+            return observed
+    return None
+
+
 class ClockGuard:
     def __init__(self, hass, coordinator):
         self.hass = hass
@@ -52,6 +62,7 @@ class ClockGuard:
         self.loaded = False
         self.samples = deque(maxlen=60)
         self.pending = None
+        self.early_pending = None
         self.context = None
         self.handled = None
         self.schedule_key = None
@@ -75,6 +86,7 @@ class ClockGuard:
     def reset_observations(self, reason="Waiting for transition"):
         self.samples.clear()
         self.pending = None
+        self.early_pending = None
         self.data.update(status=reason, reason=reason)
 
     def unavailable(self, reason="Heater unavailable"):
@@ -107,14 +119,10 @@ class ClockGuard:
         if schedule is None:
             self.reset_observations("No verified tariff")
             return
-        now = self.coordinator.local_now()
-        observed = state.register_read_at.get("dr_status")
-        if observed:
-            observed = datetime.fromisoformat(observed).astimezone(now.tzinfo)
-        if observed is None or not 0 <= (now - observed).total_seconds() <= MAX_GAP:
+        now = fresh_dr_time(state, self.coordinator.local_now())
+        if now is None:
             self.unavailable("Fresh DR timestamp unavailable")
             return
-        now = observed
         stamp = now.timestamp()
         timing = tariff_timing(schedule, now)
         reason = timing.get("reason") or gate_reason(state)
@@ -147,8 +155,16 @@ class ClockGuard:
             last_observed_at=now.isoformat(),
             next_transition_at=timing["next"]["at"].isoformat(),
         )
+        # Check the upcoming boundary even if the previous one was already verified.
+        prior = (
+            self.samples[-1][1]
+            if len(self.samples) >= 2 and self.samples[-1][1] == self.samples[-2][1]
+            else None
+        )
+        self.samples.append((stamp, actual))
+        if await self._observe_early(schedule, context, now, timing, prior, actual):
+            return
         if self.handled == key:
-            self.samples.append((stamp, actual))
             return
         pre = [(at, value) for at, value in self.samples if boundary - PRE_WINDOW <= at < boundary]
         if self.pending is None and 0 <= stamp - boundary <= CHECK_WINDOW:
@@ -156,9 +172,8 @@ class ClockGuard:
                 # Load up may start late or never appear. Require a stable actual
                 # pre-boundary level and retain it through the pre-write check.
                 self.pending = {"key": key, "boundary": boundary, "before": pre[-1][1], "bad": []}
-            elif stamp - boundary > GRACE_SECONDS:
+            elif stamp - boundary > GRACE_SECONDS and not self.data["desync_active"]:
                 self.data.update(status="Waiting for transition", reason="No fresh pre-transition evidence")
-        self.samples.append((stamp, actual))
         if self.pending is None or self.pending["key"] != key:
             return
         age = stamp - boundary
@@ -209,19 +224,67 @@ class ClockGuard:
         observed_before = self.pending["before"]
         self.handled = key
         self.pending = None
+        await self._confirm_desync(schedule, context, transition, observed_before, now, "missed")
+
+    async def _observe_early(self, schedule, context, now, timing, prior, actual):
+        transition = timing["next"]
+        key = transition["at"].isoformat()
+        stamp = now.timestamp()
+        early_by = transition["at"].timestamp() - stamp
+        if (
+            not GRACE_SECONDS < early_by <= EARLY_WINDOW
+            or stamp - timing["transition"]["at"].timestamp() <= CHECK_WINDOW
+            or transition["at"].date() != now.date()
+            or actual != transition["after"]
+            or self.data.get("early_transition_at") == key
+        ):
+            self.early_pending = None
+            if self.data["status"] == "Checking early transition":
+                self.data.update(status="Waiting for transition", reason="Early transition did not persist")
+            return False
+
+        if self.early_pending is None or self.early_pending["key"] != key:
+            if prior not in transition["before_values"]:
+                return False
+            self.early_pending = {"key": key, "first": now, "reads": 0}
+        self.early_pending["reads"] += 1
+        first = self.early_pending["first"]
+        if self.early_pending["reads"] < 3 or stamp - first.timestamp() < CONFIRM_SPAN:
+            self.data.update(
+                status="Checking early transition", reason="Confirming early tariff change with fresh reads"
+            )
+            return True
+
+        self.early_pending = None
+        self.data.update(
+            early_transition_at=key,
+            early_transition_observed_at=first.isoformat(),
+            early_by_seconds=round(transition["at"].timestamp() - first.timestamp()),
+        )
+        await self._confirm_desync(schedule, context, transition, actual, now, "early")
+        return True
+
+    async def _confirm_desync(self, schedule, context, transition, observed_level, now, kind):
+        stamp = now.timestamp()
+        key = transition["at"].isoformat()
+        evidence = (
+            "The next tariff level arrived early and persisted through fresh reads"
+            if kind == "early"
+            else "DR stayed at the previous level after repeated fresh reads"
+        )
         if not self.data["desync_active"]:
             self.data["desync_count"] += 1
             self.data["correction_attempted"] = False
-            self._notify(
-                "Clock desync detected: the expected tariff transition was missed. Checking the saved schedule before correction."
-            )
+            self._notify(f"Clock desync detected: {evidence}. Checking the saved schedule before correction.")
         self.data.update(
             status="Clock desync detected",
             desync_active=True,
             last_desync_at=now.isoformat(),
-            missed_transition_at=key,
-            reason="DR stayed at the previous level after repeated fresh reads",
+            last_desync_kind=kind,
+            reason=evidence,
         )
+        if kind == "missed":
+            self.data["missed_transition_at"] = key
         await self.store.async_save(self.data)
         if not self.automatic:
             self.data["reason"] = "Automatic correction is disabled"
@@ -240,9 +303,9 @@ class ClockGuard:
                 self.data["reason"] = "Automatic correction is limited to once per 24 hours"
                 await self.store.async_save(self.data)
                 return
-        await self._correct(schedule, context, transition, observed_before)
+        await self._correct(schedule, context, transition, observed_level, kind)
 
-    async def _correct(self, schedule, context, transition, observed_before):
+    async def _correct(self, schedule, context, transition, observed_level, kind):
         """Compare device tariff and reread live status before the single write."""
         coordinator = self.coordinator
         try:
@@ -256,10 +319,14 @@ class ClockGuard:
             now = coordinator.local_now()
             timing = tariff_timing(schedule, now)
             reason = gate_reason(fresh) or timing.get("reason")
+            age = now.timestamp() - transition["at"].timestamp()
+            boundary = "next" if kind == "early" else "transition"
+            in_window = -EARLY_WINDOW <= age < -GRACE_SECONDS if kind == "early" else 0 <= age <= CHECK_WINDOW
             if (
                 reason
-                or timing["transition"]["at"] != transition["at"]
-                or now.timestamp() - transition["at"].timestamp() > CHECK_WINDOW
+                or fresh_dr_time(fresh, now) is None
+                or timing[boundary]["at"] != transition["at"]
+                or not in_window
                 or str(now.tzinfo) != context[1]
                 or now.utcoffset().total_seconds() != context[2]
                 or fresh.target_temperature != context[4]
@@ -269,9 +336,9 @@ class ClockGuard:
                     status="Check unavailable", reason=reason or "Conditions changed before correction"
                 )
                 return
-            if decode_dr(fresh.registers["dr_status"]) != observed_before:
+            if decode_dr(fresh.registers["dr_status"]) != observed_level:
                 self.data.update(
-                    status="Late transition observed",
+                    status="Check unavailable" if kind == "early" else "Late transition observed",
                     reason="Status changed before correction; no write sent",
                 )
                 return
@@ -279,7 +346,7 @@ class ClockGuard:
                 last_auto_attempt_at=now.isoformat(),
                 correction_attempted=True,
                 status="Correcting clock",
-                reason="Confirmed schedule and missed DR transition",
+                reason=f"Confirmed schedule and {kind} DR transition",
             )
             await self.store.async_save(self.data)
             saved = await self.hass.async_add_executor_job(_saved_attempt, self.store.path)
@@ -291,7 +358,7 @@ class ClockGuard:
             finally:
                 if coordinator.client.clock_operation is not previous:
                     await coordinator.clock.async_record_operation(
-                        coordinator.client.clock_operation, reason="missed_tariff_transition"
+                        coordinator.client.clock_operation, reason=f"{kind}_tariff_transition"
                     )
             self.data.update(
                 status="Clock set; awaiting verification",

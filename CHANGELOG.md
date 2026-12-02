@@ -1,3 +1,12 @@
+# 3.0.4 — December 1, 2026
+
+- Detect a sustained tariff transition up to 90 minutes early, including an
+  hour-ahead heater after the fall daylight saving change. Record the scheduled
+  and observed times and the offset in Clock synchronization.
+- Use the existing schedule readback, fresh-state, utility and clock-write limits
+  for both early and missed transitions. A corrected early boundary can verify
+  synchronization when it later occurs on time. Load-up starts remain excluded.
+
 # 3.0.3 — October 11, 2026
 
 - Exclude load-up starts from clock verification after owner history showed

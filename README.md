@@ -155,13 +155,14 @@ Instantaneous power and historical cloud data are not provided.
 **Clock:** **Automatic clock correction** is enabled by default. The integration
 compares the selected tariff's value-changing Baseline/DR boundaries with the heater's live
 DR status. The **Clock synchronization** sensor shows progress and any detected
-desync. Its attributes retain the last desync time, event count, correction outcome
-and last verified transition, even after timing is verified again.
+desync. Its attributes retain the last desync time and type, event count, correction
+outcome and last verified transition. For an early change they also show the
+scheduled time, first observed time and seconds early.
 
 A check requires a fully confirmed tariff, Hybrid mode, clear utility/override
-status, and fresh observations before and after the boundary. It allows three
-minutes for the transition, then requires three mismatched readings spanning at
-least one minute. It pauses for gaps, changed mode/setpoint, holidays and the
+status, and fresh observations. At the scheduled time, it allows three minutes
+for the transition before confirming a potential miss with three mismatched
+readings spanning at least one minute. Checks pause for gaps, changed mode/setpoint, holidays and the
 following day, season-change dates, and DST-change dates. Boundaries that keep
 the same DR value cannot verify timing. Keep the default 30-second poll interval;
 read gaps over 90 seconds invalidate a check.
@@ -176,14 +177,18 @@ the scheduled tariff level on time to verify synchronization. For PSEG 195 / Mor
 Savings in October, this removes the 03:00 check and keeps the 06:00 check.
 The programmed load-up schedule itself is unchanged.
 
-A missed transition raises **Clock desync detected** and a persistent notification.
-This is an inference from missed tariff execution, not a direct measurement of
-clock drift. Before correction, the integration reads the complete device schedule
+An early or missed transition raises **Clock desync detected** and a persistent
+notification. An early check needs two agreeing reads at the preceding tariff
+level, followed by at least three reads of the next scheduled level spanning a
+minute. It checks up to 90 minutes ahead and ignores changes within the normal
+three-minute tolerance. This catches an hour-ahead schedule after a fallback from
+daylight saving time. These are timing inferences from live tariff execution.
+Before correction, the integration reads the complete device schedule
 and checks that it still matches the saved tariff, then rereads live status. A
 mismatch or changed conditions stops correction. An accepted clock write remains
 **Clock set; awaiting verification** until a later on-time transition is observed.
 There is at most one automatic write per unresolved desync episode and at most
-one per 24 hours; the limit survives restarts and failed writes. A further missed
+one per 24 hours; the limit survives restarts and failed writes. A further early or missed
 transition after a correction requires manual attention.
 
 Turn Automatic clock correction off to keep detection without clock writes.
