@@ -97,6 +97,10 @@ class HeaterClient:
         self.connections = 0
         self.authentications = 0
         self.enrollment_attempted = False
+        # Enabled only during setup. Keep a shareable trace, including reconnects.
+        self.setup_trace: deque | None = None
+        self._setup_started = monotonic()
+        self._notification_count = 0
         self.optional_registers = {}
         self.unsupported_registers = set()
         self.extended_capture = None
@@ -110,6 +114,15 @@ class HeaterClient:
         record = {"time": datetime.now(timezone.utc).isoformat(), "event": event, **details}
         self.events.append(record)
         LOGGER.debug("%s", record)
+
+    def _setup_event(self, label):
+        if self.setup_trace is not None:
+            elapsed = monotonic() - self._setup_started
+            self.setup_trace.append(f"{elapsed:.1f}s {label} (notifications={self._notification_count})")
+
+    def setup_report(self):
+        """Include unparsed notifications that arrived after the last recorded event."""
+        return f"{' -> '.join(self.setup_trace or ())} | total_notifications={self._notification_count}"
 
     def diagnostics(self):
         return {
@@ -130,12 +143,16 @@ class HeaterClient:
         if client is not self._client:
             return
         self._authenticated = False
+        self._setup_event("link lost")
         self._record("disconnected")
         if self._pending and not self._pending.done():
             self._pending.set_exception(BleakError("Heater disconnected"))
 
     def _notification(self, _sender, data):
+        self._notification_count += 1
         for packet in self._buffer.feed(data):
+            if self.setup_trace is not None:
+                self._setup_event(f"reply {packet[1]:02X} status={packet[-2]:02X}")
             # Session traffic can reveal credentials/digests; never log its payload.
             if packet[1] in (0x02, 0x04):
                 self._record("rx", frame=packet.hex().upper())
@@ -155,7 +172,13 @@ class HeaterClient:
             self._record("tx_session", opcode=data[1])
         try:
             async with asyncio.timeout(self._timeout if timeout is None else timeout):
+                if self.setup_trace is not None:
+                    self._setup_event(f"write {data[1]:02X} ({len(data)} bytes)")
+                if data[1] == 0xF0:
+                    self.enrollment_attempted = True
                 await self._client.write_gatt_char(WRITE_UUID, data, response=True)
+                if self.setup_trace is not None:
+                    self._setup_event(f"write {data[1]:02X} returned")
                 packet = await future
             check_status(packet)
             return packet
@@ -173,16 +196,25 @@ class HeaterClient:
         self.authentications += 1
         self._record("authenticated")
 
-    async def _ensure_connection(self):
+    async def _write_pin(self):
+        self._setup_event("PIN write")
+        await self._client.write_gatt_char(WRITE_UUID, self.pin.encode("ascii"), response=True)
+        self._setup_event("PIN write returned")
+
+    async def _ensure_connection(self, *, enrolling=False):
         if self._client is None or not self._client.is_connected:
             self._authenticated = False
             self._buffer = FrameBuffer()
+            self._setup_event("connect")
             self._client = await self._connector(self._disconnected)
             self.connections += 1
             self._record("connected")
             # PIN is six ASCII bytes, NOT hexadecimal and NOT a framed command.
             async with asyncio.timeout(self._timeout):
-                await self._client.write_gatt_char(WRITE_UUID, self.pin.encode("ascii"), response=True)
+                if self.setup_trace is not None:
+                    self._setup_event(f"connected MTU={getattr(self._client, 'mtu_size', 'unknown')}")
+                if not enrolling:
+                    await self._write_pin()
                 session_client = self._client
                 self._notification_session = session = object()
 
@@ -190,7 +222,11 @@ class HeaterClient:
                     if self._notification_session is session:
                         self._notification(sender, data)
 
+                self._setup_event("subscribe")
                 await session_client.start_notify(NOTIFY_UUID, notification)
+                self._setup_event("subscribed")
+                if enrolling:
+                    await self._write_pin()
 
     async def _ensure_session(self):
         await self._ensure_connection()
@@ -201,12 +237,18 @@ class HeaterClient:
         """Only called following explicit one-time setup confirmation."""
         async with self._lock:
             try:
-                await self._ensure_connection()
-                self.enrollment_attempted = True
-                await self._request(
+                await self._ensure_connection(enrolling=True)
+                acknowledgement = await self._request(
                     frame(0xF0, self.identifier.encode("ascii")),
                     lambda p: p[1] == 0x0F,
                 )
+                if len(acknowledgement) == 6:
+                    self._setup_event(f"enrollment acknowledged slot={acknowledgement[3]}")
+            except StatusError:
+                # A verified rejection is different from losing the reply to a write.
+                self.enrollment_attempted = False
+                await self._close()
+                raise
             except BaseException:
                 await self._close()
                 raise

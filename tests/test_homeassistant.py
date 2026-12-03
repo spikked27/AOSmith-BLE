@@ -1,10 +1,14 @@
 """Exercise HA flow/entity APIs on an installed Home Assistant runtime."""
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.components.bluetooth.match import ble_device_matches
 from homeassistant.components.water_heater import WaterHeaterEntityFeature
+from homeassistant.config_entries import ConfigEntriesFlowManager
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
@@ -12,6 +16,7 @@ from custom_components.aosmith_ble.client import HeaterState
 from custom_components.aosmith_ble.config_flow import ConfigFlow, is_heater, suggested_pin
 from custom_components.aosmith_ble.const import DOMAIN, MODE, SERVICE_UUID, SETPOINT, clean_options
 from custom_components.aosmith_ble.diagnostics import async_get_config_entry_diagnostics
+from custom_components.aosmith_ble.protocol import StatusError
 from custom_components.aosmith_ble.sensor import HeaterSensor
 from custom_components.aosmith_ble.water_heater import Heater
 
@@ -62,6 +67,14 @@ def test_discovery_recognizes_name_or_service():
     assert not is_heater(SimpleNamespace(name="Other device", service_uuids=[]))
 
 
+@pytest.mark.parametrize("name", ["iCOMM-example", "ICOMM-example"])
+def test_ha_automatic_discovery_without_advertised_service(name):
+    manifest = Path(__file__).parents[1] / "custom_components/aosmith_ble/manifest.json"
+    matchers = json.loads(manifest.read_text())["bluetooth"]
+    info = SimpleNamespace(name=name, connectable=True, service_uuids=[])
+    assert any(ble_device_matches(matcher, info) for matcher in matchers)
+
+
 async def test_discovery_waits_for_uncached_advertisement(tmp_path):
     hass = HomeAssistant(str(tmp_path))
     flow = ConfigFlow()
@@ -91,6 +104,11 @@ async def test_empty_discovery_offers_retry_and_manual(tmp_path):
     hass = HomeAssistant(str(tmp_path))
     flow = ConfigFlow()
     flow.hass = hass
+    manager = ConfigEntriesFlowManager(hass, MagicMock(), {})
+    flow.handler = DOMAIN
+    flow.flow_id = "empty-scan"
+    flow.context = {"source": "user"}
+    manager._async_add_flow_progress(flow)
     with (
         patch(
             "custom_components.aosmith_ble.config_flow.bluetooth.async_discovered_service_info",
@@ -104,10 +122,14 @@ async def test_empty_discovery_offers_retry_and_manual(tmp_path):
             AsyncMock(side_effect=TimeoutError),
         ),
     ):
-        result = await flow.async_step_discover()
-    assert result["type"] == "menu"
-    assert result["step_id"] == "discovery_empty"
-    assert set(result["menu_options"]) == {"discover", "manual"}
+        await manager._async_handle_step(flow, "user", None)
+        for _ in range(2):
+            result = await manager.async_configure(flow.flow_id, {"next_step_id": "discover"})
+            assert result["type"] == "menu"
+            assert result["step_id"] == "discovery_empty"
+            assert set(result["menu_options"]) == {"discover", "manual"}
+        result = await manager.async_configure(flow.flow_id, {"next_step_id": "manual"})
+        assert result["step_id"] == "manual"
     await hass.async_stop()
 
 
@@ -178,6 +200,7 @@ async def test_new_pairing_retry_does_not_duplicate_enrollment(tmp_path):
     client = SimpleNamespace(
         enroll=AsyncMock(),
         read_state=AsyncMock(side_effect=TimeoutError),
+        setup_report=lambda: "test trace",
         disconnect=AsyncMock(),
         enrollment_attempted=True,
     )
@@ -190,6 +213,31 @@ async def test_new_pairing_retry_does_not_duplicate_enrollment(tmp_path):
     assert result["type"] == "create_entry"
     assert result["data"]["pairing_identifier"] == generated
     client.enroll.assert_awaited_once()
+    await hass.async_stop()
+
+
+async def test_rejected_enrollment_can_be_retried_in_same_flow(tmp_path, caplog):
+    hass = HomeAssistant(str(tmp_path))
+    flow = ConfigFlow()
+    flow.hass = hass
+    flow._address = "AA:BB:CC:DD:EE:FF"
+    result = await flow.async_step_credentials({"pin": "123456", "pairing": "new"})
+    identifier = result["description_placeholders"]["identifier"]
+    client = SimpleNamespace(
+        enroll=AsyncMock(side_effect=[StatusError(2), None]),
+        read_state=AsyncMock(return_value=HeaterState(125, 4, 5, 0)),
+        disconnect=AsyncMock(),
+        enrollment_attempted=False,
+        setup_report=lambda: "reply 0F status=02",
+    )
+    with patch("custom_components.aosmith_ble.config_flow.make_client", return_value=client):
+        result = await flow.async_step_confirm({})
+        assert result["errors"]["base"] == "enrollment_timeout"
+        assert "AO Smith pairing report" in caplog.text and "reply 0F status=02" in caplog.text
+        assert all(secret not in caplog.text for secret in (identifier, flow._address, "123456"))
+        result = await flow.async_step_confirm({})
+    assert result["data"]["pairing_identifier"] == identifier
+    assert client.enroll.await_count == 2
     await hass.async_stop()
 
 

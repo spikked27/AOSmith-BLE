@@ -1,3 +1,11 @@
+# 3.0.5 — December 3, 2026
+
+- Fix the empty-scan menu and automatic discovery of mixed-case iCOMM advertisements.
+- Write a shareable timing and transport report when setup fails, including
+  separate enrollment, challenge and authentication events.
+- Retry enrollment after an explicit heater rejection. Preserve the identifier
+  and avoid a duplicate enrollment when the outcome of a write is unknown.
+
 # 3.0.4 — December 1, 2026
 
 - Detect a sustained tariff transition up to 90 minutes early, including an

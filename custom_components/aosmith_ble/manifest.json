@@ -3,6 +3,10 @@
   "name": "AO Smith Local BLE",
   "bluetooth": [
     {
+      "local_name": "iCOMM-*",
+      "connectable": true
+    },
+    {
       "local_name": "ICOMM-*",
       "connectable": true
     },
@@ -25,6 +29,6 @@
   "requirements": [
     "bleak-retry-connector>=4.4.3"
   ],
-  "version": "3.0.4",
+  "version": "3.0.5",
   "issue_tracker": "https://github.com/spikked27/AOSmith-BLE/issues"
 }

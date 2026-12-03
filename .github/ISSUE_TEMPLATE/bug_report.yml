@@ -36,4 +36,4 @@ body:
     id: diagnostics
     attributes:
       label: Logs and diagnostics
-      description: Wait for the diagnostic-read completion notification before downloading. Review files for private information; never post your PIN or pairing identifier.
+      description: For setup failures, copy the “AO Smith pairing report” line from Settings → System → Logs. For an installed device, wait for the diagnostic-read completion notification before downloading. Keep the PIN and pairing identifier private.

@@ -12,6 +12,14 @@ Enrollment is the separately confirmed `BD F0 16 <18-byte identifier> <CRC>`.
 Never send deletion opcode F3 in this integration. F1's literal 01 follows the
 tested app sequence; multi-slot behavior needs validation on additional heaters.
 
+The original manual HPS10-80H45DV test received status 02 during enrollment,
+then a successful slot-1 acknowledgement with notifications enabled and the
+correct ASCII PIN. The heater also answered a challenge before a new identifier
+was stored. From 3.0.5, new enrollment subscribes before sending the PIN, matching
+the manual sequence. Reconnecting with an existing identifier retains the
+previously tested PIN-first order. A verified rejection permits an explicit
+retry. Losing the acknowledgement leaves the outcome unknown.
+
 CRC uses the exact 256-entry table in `crc_table.py`, initially zero, updated with
 `table[crc XOR byte]`. Table came from APK function 14503; it must not be silently
 replaced by a presumed standard CRC implementation.

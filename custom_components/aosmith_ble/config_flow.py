@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 import secrets
+from collections import deque
 
 import voluptuous as vol
 from bleak.exc import BleakError
@@ -19,6 +20,7 @@ from .const import (
     CONF_PIN,
     DOMAIN,
     SERVICE_UUID,
+    VERSION,
     clean_options,
 )
 from .coordinator import make_client
@@ -102,10 +104,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 except TimeoutError:
                     devices = cached_devices()
         if not devices:
-            return self.async_show_menu(
-                step_id="discovery_empty",
-                menu_options=["discover", "manual"],
-            )
+            return await self.async_step_discovery_empty()
         return self.async_show_form(
             step_id="discover",
             data_schema=vol.Schema(
@@ -114,6 +113,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 }
             ),
         )
+
+    async def async_step_discovery_empty(self, user_input=None):
+        return self.async_show_menu(step_id="discovery_empty", menu_options=["discover", "manual"])
 
     async def async_step_manual(self, user_input=None):
         errors = {}
@@ -178,7 +180,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_confirm(self, user_input=None):
         errors = {}
         if user_input is not None:
+            failure = "profile check"
             client = make_client(self.hass, self._data)
+            client.setup_trace = deque(maxlen=100)
+            if self._new_pairing:
+                method = "reuse-after-enrollment-attempt" if self._enroll_attempted else "new"
+            else:
+                method = "existing"
             try:
                 if self._new_pairing and not self._enroll_attempted:
                     await client.enroll()
@@ -191,13 +199,27 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         title=self._name or "AO Smith water heater", data=self._data
                     )
             except StatusError as err:
+                failure = f"heater status 0x{err.status:02X}"
                 errors["base"] = "pairing_full" if err.code == 4 else "authentication_failed"
-            except (BleakError, TimeoutError):
+                if err.code == 2 and method == "new" and not client.enrollment_attempted:
+                    errors["base"] = "enrollment_timeout"
+            except (BleakError, TimeoutError) as err:
+                failure = type(err).__name__
                 errors["base"] = "cannot_connect"
             except ProtocolError:
+                failure = "invalid protocol response"
                 errors["base"] = "invalid_response"
             finally:
                 self._enroll_attempted |= client.enrollment_attempted
+                if errors:
+                    LOGGER.warning(
+                        "AO Smith pairing report v%s | method=%s | result=%s | cause=%s | %s",
+                        VERSION,
+                        method,
+                        errors["base"],
+                        failure,
+                        client.setup_report(),
+                    )
                 await client.disconnect()
         return self.async_show_form(
             step_id="confirm",

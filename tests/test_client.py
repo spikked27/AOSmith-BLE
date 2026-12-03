@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+from collections import deque
 from unittest.mock import AsyncMock
 
 import pytest
@@ -11,7 +12,7 @@ from bleak.exc import BleakError
 
 from custom_components.aosmith_ble.client import HeaterClient
 from custom_components.aosmith_ble.const import MODE, WRITE_UUID
-from custom_components.aosmith_ble.protocol import ProtocolError, crc
+from custom_components.aosmith_ble.protocol import ProtocolError, StatusError, crc
 
 IDENTIFIER = "HA0000000000000001"
 
@@ -140,6 +141,51 @@ async def test_authenticated_snapshot(client, peripheral):
     assert client.authentications == 1
     await client.read_state()
     assert client.authentications == 1
+
+
+@pytest.mark.parametrize("reject", [True, False])
+async def test_first_enrollment_failure_is_shareable(client, peripheral, reject):
+    client.setup_trace = deque(maxlen=100)
+    original = peripheral.write_gatt_char
+
+    async def write(uuid, data, response):
+        if data[:2] != bytes.fromhex("BDF0"):
+            return await original(uuid, data, response)
+        if reject:
+            peripheral.send(reply(0x0F, status=4))
+        else:
+            peripheral.notify(None, b"unrecognized")
+
+    peripheral.write_gatt_char = write
+    with pytest.raises(StatusError if reject else TimeoutError):
+        await client.enroll()
+    assert client.enrollment_attempted is (not reject)
+    trace = client.setup_report()
+    assert trace.index("subscribed") < trace.index("PIN write returned") < trace.index("write F0")
+    assert "PIN write returned" in trace and "subscribed" in trace and "write F0 (22 bytes)" in trace
+    assert ("reply 0F status=04" in trace) is reject
+    assert f"total_notifications={2 if reject else 1}" in trace
+    assert IDENTIFIER not in trace and "123456" not in trace and "unrecognized" not in trace
+
+
+async def test_silent_challenge_after_enrollment(client, peripheral):
+    client.setup_trace = deque(maxlen=100)
+    await client.enroll()
+    original = peripheral.write_gatt_char
+
+    async def write(uuid, data, response):
+        if data[:2] != bytes.fromhex("BDF4"):
+            await original(uuid, data, response)
+
+    peripheral.write_gatt_char = write
+    with pytest.raises(TimeoutError):
+        await client.read_state()
+    trace = client.setup_report()
+    assert "enrollment acknowledged slot=1" in trace
+    assert trace.count("write F4 returned") == 2
+    assert trace.count("write F0 returned") == 1
+    assert "reply 4F" not in trace
+    assert IDENTIFIER not in trace and "123456" not in trace
 
 
 async def test_expired_session_reauthenticates_once(client, peripheral):

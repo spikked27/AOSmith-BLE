@@ -1,13 +1,19 @@
-## AO Smith Local BLE 3.0.4
+## AO Smith Local BLE 3.0.5
 
-Clock synchronization now detects tariff changes that happen early, including
-the roughly one-hour shift seen after daylight saving time ended. Its sensor
-shows when the change was scheduled, when the heater changed and how far ahead
-it was. The existing checks for missed transitions and variable Load up starts
-remain in place.
+Home Assistant now recognizes the mixed-case iCOMM Bluetooth name during
+automatic discovery. When a scan finds no heaters, the setup screen offers
+another scan and manual address entry.
 
-Automatic correction still requires a matching tariff read directly from the
-heater and fresh, eligible demand-response readings. One accepted clock write
-requires a subsequent on-time tariff transition for verification.
+A failed setup writes a single **AO Smith pairing report** to **Settings →
+System → Logs** at the default log level. The report distinguishes first-time
+enrollment from a retry or an existing pairing and includes elapsed time,
+Bluetooth writes, reply status and notification counts. It omits the PIN,
+pairing identifier, heater name, address and packet contents.
 
-Update through HACS and restart Home Assistant Core to load the integration.
+First-time setup enables notifications before sending the PIN, following the
+successful manual enrollment on the HPS10-80H45DV. If the heater reports that
+the pairing window expired, setup explains how to retry. If a write may already have stored the
+identifier, retrying in the same setup flow reuses it.
+
+Update through HACS and restart Home Assistant Core before retrying setup.
+Support for the newly reported heater and firmware combinations is still under investigation.

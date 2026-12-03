@@ -83,6 +83,12 @@ For an existing pairing, choose **Reuse an existing local pairing** and enter it
 exact identifier. Retry the same setup flow after a timeout. Existing pairings
 are never deleted. Home Assistant backups preserve the credentials.
 
+If setup fails, open **Settings → System → Logs** and search for
+**AO Smith pairing report**. Copy that single line into the issue. It records
+connection attempts, elapsed time, the reported MTU, writes, replies and
+notification counts. It omits credentials, device addresses and packet
+payloads. This report works before the device is added and at the default log level.
+
 ## Tariffs and savings
 
 1. Open the integration's **Configure** gear.

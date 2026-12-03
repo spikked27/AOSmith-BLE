@@ -34,7 +34,7 @@
       },
       "confirm": {
         "title": "Confirm local connection",
-        "description": "Action: {action}. Your local pairing identifier is {identifier}. Save this identifier before continuing. New pairing stores one key in the heater; existing keys are never deleted. No temperature or mode change is made. On a retry after a pairing attempt, this flow reuses this identifier instead of enrolling again."
+        "description": "Action: {action}. Your local pairing identifier is {identifier}. Save this identifier before continuing. New pairing stores one key in the heater; existing keys are never deleted. No temperature or mode change is made. For first enrollment, turn on pairing at the heater just before confirming. Retry here to keep this identifier. If the heater may have stored it, the retry checks the existing pairing."
       },
       "discovery_empty": {
         "title": "Heater not found yet",
@@ -50,8 +50,9 @@
       "invalid_pin": "Enter six ASCII digits.",
       "invalid_identifier": "Use exactly 18 ASCII letters/digits.",
       "identifier_required": "Enter the identifier already enrolled in your heater.",
-      "cannot_connect": "Could not communicate. Disconnect other apps, enable heater Bluetooth, and check adapter/proxy range. Retry reuses the displayed identifier if enrollment was attempted.",
+      "cannot_connect": "Setup could not finish. In Settings → System → Logs, copy the line starting with “AO Smith pairing report”. It records which step failed. Retry here to keep the same identifier.",
       "authentication_failed": "Authentication failed. Verify PIN and identifier. If a pairing attempt timed out, reuse that same identifier.",
+      "enrollment_timeout": "The heater replied that its pairing window timed out. Activate Bluetooth pairing on its control panel and retry here with the same identifier.",
       "pairing_full": "The heater has no free pairing slots. No existing keys were deleted.",
       "invalid_response": "Unexpected or corrupt response. This model may use a different protocol profile.",
       "unsupported_profile": "Readings do not match the supported next-generation heat-pump profile."
