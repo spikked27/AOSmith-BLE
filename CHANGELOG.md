@@ -1,3 +1,10 @@
+# 3.0.6 — December 4, 2026
+
+- Check pairing slot 1 before enrolling a new identifier. The pairing report
+  records the F2 reply status, a missing reply, or an interrupted check.
+- A completed check write with no reply can still proceed to enrollment on the
+  same connected link. Existing pairings skip the check.
+
 # 3.0.5 — December 3, 2026
 
 - Fix the empty-scan menu and automatic discovery of mixed-case iCOMM advertisements.

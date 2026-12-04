@@ -20,6 +20,13 @@ the manual sequence. Reconnecting with an existing identifier retains the
 previously tested PIN-first order. A verified rejection permits an explicit
 retry. Losing the acknowledgement leaves the outcome unknown.
 
+From 3.0.6, confirmed new enrollment inserts the read-only F2 slot-1 check
+between the PIN and F0. It uses the existing request spacing and timeout. A
+validated 2F reply records only its status. Status 08 was observed for a
+missing key. If the Bluetooth write completes but no matching reply arrives
+within the timeout, enrollment can proceed on the same link. A failed write
+or a lost connection before F0 leaves enrollment available for an explicit retry.
+
 CRC uses the exact 256-entry table in `crc_table.py`, initially zero, updated with
 `table[crc XOR byte]`. Table came from APK function 14503; it must not be silently
 replaced by a presumed standard CRC implementation.

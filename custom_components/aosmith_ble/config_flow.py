@@ -204,7 +204,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 if err.code == 2 and method == "new" and not client.enrollment_attempted:
                     errors["base"] = "enrollment_timeout"
             except (BleakError, TimeoutError) as err:
-                failure = type(err).__name__
+                failure = "TimeoutError" if isinstance(err, TimeoutError) else type(err).__name__
                 errors["base"] = "cannot_connect"
             except ProtocolError:
                 failure = "invalid protocol response"

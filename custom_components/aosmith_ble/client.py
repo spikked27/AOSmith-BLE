@@ -49,6 +49,10 @@ from .timing import DR_NAMES, decode_dr, schedule_digest
 LOGGER = logging.getLogger(__name__)
 
 
+class _ReplyTimeout(TimeoutError):
+    """The Bluetooth write completed but no matching reply arrived in time."""
+
+
 @dataclass(frozen=True)
 class HeaterState:
     target_temperature: float
@@ -165,6 +169,7 @@ class HeaterClient:
         await asyncio.sleep(self._spacing)
         self._buffer = FrameBuffer()
         future = asyncio.get_running_loop().create_future()
+        write_returned = False
         self._pending, self._matcher = future, matcher
         if data[1] in (0xA0, 0x40):
             self._record("tx", frame=data.hex().upper())
@@ -177,11 +182,16 @@ class HeaterClient:
                 if data[1] == 0xF0:
                     self.enrollment_attempted = True
                 await self._client.write_gatt_char(WRITE_UUID, data, response=True)
+                write_returned = True
                 if self.setup_trace is not None:
                     self._setup_event(f"write {data[1]:02X} returned")
                 packet = await future
             check_status(packet)
             return packet
+        except TimeoutError as err:
+            if write_returned:
+                raise _ReplyTimeout from err
+            raise
         finally:
             self._pending, self._matcher = None, None
             if not future.done():
@@ -233,11 +243,30 @@ class HeaterClient:
         if not self._authenticated:
             await self._authenticate()
 
+    async def _check_pairing_slot(self):
+        """Check slot 1 for a protocol reply. Discard the slot contents."""
+        try:
+            packet = await self._request(frame(0xF2, b"\x01"), lambda p: p[1] == 0x2F)
+            outcome = f"reply status={packet[-2]:02X}"
+        except StatusError as err:
+            # An empty slot can reply with status 08. Any status proves a reply arrived.
+            outcome = f"reply status={err.status:02X}"
+        except _ReplyTimeout:
+            outcome = "no matching reply before timeout"
+        except (BleakError, TimeoutError) as err:
+            self._setup_event(f"F2 check interrupted ({type(err).__name__})")
+            raise
+        self._setup_event(f"F2 check: {outcome}")
+        LOGGER.info("AO Smith new pairing F2 check: %s", outcome)
+        if not self._client.is_connected:
+            raise BleakError("Heater disconnected during pairing slot check")
+
     async def enroll(self):
         """Only called following explicit one-time setup confirmation."""
         async with self._lock:
             try:
                 await self._ensure_connection(enrolling=True)
+                await self._check_pairing_slot()
                 acknowledgement = await self._request(
                     frame(0xF0, self.identifier.encode("ascii")),
                     lambda p: p[1] == 0x0F,

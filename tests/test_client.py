@@ -65,7 +65,10 @@ class FakePeripheral:
                 return
             assert crc(data[:-1]) == data[-1]
             opcode = data[1]
-            if opcode == 0xF0:
+            if opcode == 0xF2:
+                assert data == bytes.fromhex("BD F2 05 01 D8")
+                self.send(reply(0x2F, status=8))
+            elif opcode == 0xF0:
                 assert data[3:-1] == IDENTIFIER.encode()
                 self.send(reply(0x0F, b"\x01"))
             elif opcode == 0xF4:
@@ -139,6 +142,7 @@ async def test_authenticated_snapshot(client, peripheral):
     assert (state.mode, state.availability, state.fault) == (4, 5, 0)
     assert peripheral.writes[0] == b"123456"
     assert client.authentications == 1
+    assert not any(p[:2] == bytes.fromhex("BD F2") for p in peripheral.writes)
     await client.read_state()
     assert client.authentications == 1
 
@@ -164,8 +168,63 @@ async def test_first_enrollment_failure_is_shareable(client, peripheral, reject)
     assert trace.index("subscribed") < trace.index("PIN write returned") < trace.index("write F0")
     assert "PIN write returned" in trace and "subscribed" in trace and "write F0 (22 bytes)" in trace
     assert ("reply 0F status=04" in trace) is reject
-    assert f"total_notifications={2 if reject else 1}" in trace
+    assert "F2 check: reply status=08" in trace
+    assert f"total_notifications={4 if reject else 3}" in trace
     assert IDENTIFIER not in trace and "123456" not in trace and "unrecognized" not in trace
+
+
+@pytest.mark.parametrize("status", [0x80, 0x08, 0x01, None])
+async def test_slot_check_is_diagnostic_only(client, peripheral, caplog, status):
+    client.setup_trace = deque(maxlen=100)
+    caplog.set_level("DEBUG", logger="custom_components.aosmith_ble.client")
+    original = peripheral.write_gatt_char
+    commands = []
+    private_data = b"PRIVATE-SLOT-VALUE"
+
+    async def write(uuid, data, response):
+        commands.append(data)
+        if data == bytes.fromhex("BD F2 05 01 D8"):
+            assert uuid == WRITE_UUID and response is True
+            if status is not None:
+                peripheral.send(reply(0x2F, b"\x01" + private_data, status=status))
+        else:
+            await original(uuid, data, response)
+
+    peripheral.write_gatt_char = write
+    await client.enroll()
+    assert commands[:2] == [b"123456", bytes.fromhex("BD F2 05 01 D8")]
+    assert len(commands) == 3 and commands[2][1] == 0xF0
+    assert commands[2][3:-1] == IDENTIFIER.encode()
+    trace = client.setup_report()
+    outcome = "no matching reply before timeout" if status is None else f"reply status={status:02X}"
+    assert trace.index("subscribed") < trace.index("PIN write returned") < trace.index("write F2")
+    assert trace.index(f"F2 check: {outcome}") < trace.index("write F0")
+    assert f"F2 check: {outcome}" in caplog.text
+    recorded = (caplog.text + trace + json.dumps(client.diagnostics())).lower()
+    assert private_data.decode().lower() not in recorded and private_data.hex() not in recorded
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_slot_check_transport_failure_keeps_new_pairing_retryable(client, peripheral, disconnect):
+    client.setup_trace = deque(maxlen=100)
+    original = peripheral.write_gatt_char
+
+    async def write(uuid, data, response):
+        if data[:2] != bytes.fromhex("BD F2"):
+            return await original(uuid, data, response)
+        if disconnect:
+            await peripheral.disconnect()
+        else:
+            raise TimeoutError
+
+    peripheral.write_gatt_char = write
+    with pytest.raises(BleakError if disconnect else TimeoutError):
+        await client.enroll()
+    assert not client.enrollment_attempted and "write F0" not in client.setup_report()
+    assert "F2 check interrupted" in client.setup_report()
+    peripheral.write_gatt_char = original
+    await client.enroll()
+    assert client.enrollment_attempted
 
 
 async def test_silent_challenge_after_enrollment(client, peripheral):
@@ -193,7 +252,7 @@ async def test_expired_session_reauthenticates_once(client, peripheral):
     peripheral.expire_once = True
     assert (await client.read_state()).mode == 4
     assert client.authentications == 2
-    assert not any(p[1] in (0xF0, 0xF3) for p in peripheral.writes if p[0] == 0xBD)
+    assert not any(p[1] in (0xF0, 0xF2, 0xF3) for p in peripheral.writes if p[0] == 0xBD)
 
 
 @pytest.mark.parametrize("word", [0, 1, 2])
