@@ -9,8 +9,8 @@ root = Path(__file__).resolve().parents[1]
 component = root / "custom_components" / "aosmith_ble"
 manifest = json.loads((component / "manifest.json").read_text())
 version = manifest["version"]
-if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-    raise SystemExit("A stable semantic version is required for release")
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:b[1-9][0-9]*)?", version):
+    raise SystemExit("Use X.Y.Z or X.Y.ZbN for the release version")
 output = root / "dist" / "aosmith_ble.zip"
 output.parent.mkdir(exist_ok=True)
 with ZipFile(output, "w", ZIP_DEFLATED) as archive:

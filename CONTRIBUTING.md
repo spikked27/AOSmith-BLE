@@ -26,3 +26,17 @@ never use the non-ticking clock readback to trigger correction.
 
 Pull requests should explain the user-facing change, validation and model coverage.
 Do not include proprietary app binaries, raw private diagnostics or credentials.
+
+## Release channels
+
+Keep local experiments in a local checkout until the maintainer approves sharing them.
+Use the `beta` branch for opt-in prereleases and `latest` for confirmed full releases.
+For an approved beta, set the version to `X.Y.Zb1` (increment the beta number for
+each build) and update the release notes. After the candidate passes CI and the
+maintainer confirms hardware testing, promote the reviewed changes to `latest`
+with a stable `X.Y.Z` version.
+
+In GitHub Actions, run **Tests** on the intended release branch and enter the exact
+manifest version. A push or pull request runs checks only. A successful manual run
+publishes a beta as a prerelease, or marks the confirmed stable version Latest.
+The home test installation opts in using the AO Smith **Pre-release** switch.

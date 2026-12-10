@@ -2,6 +2,12 @@ name: Tests
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact approved manifest version to publish
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
@@ -40,7 +46,7 @@ jobs:
           if-no-files-found: error
   release:
     needs: tests
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/latest' || github.ref == 'refs/heads/beta')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -57,25 +63,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-          from pathlib import Path
-          version = json.loads(Path('custom_components/aosmith_ble/manifest.json').read_text())['version']
-          if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
-              raise SystemExit('Refusing to publish a non-stable version')
-          tag = f'v{version}'
-          existing = subprocess.run(['gh', 'release', 'view', tag], capture_output=True)
-          if existing.returncode == 0:
-              print(f'{tag} already released; leaving it unchanged')
-          else:
-              subprocess.run([
-                  'gh', 'release', 'create', tag, 'dist/aosmith_ble.zip',
-                  '--target', os.environ['GITHUB_SHA'],
-                  '--title', f'AO Smith Local BLE {version}',
-                  '--notes-file', 'RELEASE_NOTES.md',
-              ], check=True)
-          PY
+          CONFIRMED_VERSION: ${{ inputs.version }}
+        run: python scripts/publish_release.py
